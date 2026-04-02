@@ -729,6 +729,7 @@ pub(crate) struct ToolRunSettings {
     pub(crate) constraints: Vec<PathBuf>,
     pub(crate) overrides: Vec<PathBuf>,
     pub(crate) build_constraints: Vec<PathBuf>,
+    pub(crate) lock: Option<PathBuf>,
     pub(crate) isolated: bool,
     pub(crate) show_resolution: bool,
     pub(crate) lfs: GitLfsSetting,
@@ -759,6 +760,7 @@ impl ToolRunSettings {
             constraints,
             overrides,
             build_constraints,
+            lock,
             isolated,
             env_file,
             no_env_file,
@@ -851,6 +853,7 @@ impl ToolRunSettings {
                 .into_iter()
                 .filter_map(Maybe::into_option)
                 .collect(),
+            lock: lock.and_then(Maybe::into_option),
             isolated,
             show_resolution,
             lfs,

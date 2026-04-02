@@ -54,7 +54,7 @@ use crate::commands::pip::loggers::{
 };
 use crate::commands::pip::operations;
 use crate::commands::project::{
-    EnvironmentSpecification, PlatformState, ProjectError, resolve_names,
+    EnvironmentSpecification, PlatformState, PreferenceLocation, ProjectError, resolve_names,
 };
 use crate::commands::reporters::PythonDownloadReporter;
 use crate::commands::tool::common::{matching_packages, refine_interpreter};
@@ -105,6 +105,7 @@ pub(crate) async fn run(
     constraints: &[RequirementsSource],
     overrides: &[RequirementsSource],
     build_constraints: &[RequirementsSource],
+    lock_path: Option<&Path>,
     show_resolution: bool,
     lfs: GitLfsSetting,
     python: Option<String>,
@@ -292,6 +293,7 @@ pub(crate) async fn run(
         constraints,
         overrides,
         build_constraints,
+        lock_path,
         show_resolution,
         python.as_deref(),
         python_platform,
@@ -725,6 +727,7 @@ async fn get_or_create_environment(
     constraints: &[RequirementsSource],
     overrides: &[RequirementsSource],
     build_constraints: &[RequirementsSource],
+    lock_path: Option<&Path>,
     show_resolution: bool,
     python: Option<&str>,
     python_platform: Option<TargetTriple>,
@@ -1118,6 +1121,26 @@ async fn get_or_create_environment(
             .collect(),
         ..spec
     });
+
+    // If a lockfile was provided via `--lock`, parse it and use its versions as resolution
+    // preferences. This allows tool authors to ship reproducible dependency sets — the
+    // resolver will prefer the locked versions but may choose different ones if constraints
+    // require it.
+    let lock;
+    let spec = if let Some(lock_file) = lock_path {
+        debug!("Reading lock preferences from: {}", lock_file.display());
+        let encoded = fs_err::tokio::read_to_string(lock_file)
+            .await
+            .with_context(|| format!("Failed to read lockfile: {}", lock_file.display()))?;
+        lock = toml::from_str::<uv_resolver::Lock>(&encoded)
+            .with_context(|| format!("Failed to parse lockfile: {}", lock_file.display()))?;
+        spec.with_preferences(PreferenceLocation::Lock {
+            lock: &lock,
+            install_path: lock_file.parent().unwrap_or(Path::new(".")),
+        })
+    } else {
+        spec
+    };
 
     // Read the `--build-constraints` requirements.
     let build_constraints = Constraints::from_requirements(
