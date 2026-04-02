@@ -5487,6 +5487,17 @@ pub struct ToolRunArgs {
     )]
     pub overrides: Vec<Maybe<PathBuf>>,
 
+    /// Use a `uv.lock` file to provide version preferences for dependency resolution.
+    ///
+    /// When provided, the locked versions in the given file will be used as soft preferences
+    /// during resolution. The resolver will prefer these versions but may choose different
+    /// ones if constraints require it.
+    ///
+    /// This is useful for ensuring that tool dependencies match the versions tested by the
+    /// package author, rather than resolving to the latest compatible versions on PyPI.
+    #[arg(long, value_parser = parse_maybe_file_path, value_hint = ValueHint::FilePath)]
+    pub lock: Option<Maybe<PathBuf>>,
+
     /// Run the tool in an isolated virtual environment, ignoring any already-installed tools [env:
     /// UV_ISOLATED=]
     #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]

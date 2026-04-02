@@ -1487,6 +1487,7 @@ async fn run(cli: Cli) -> Result<ExitStatus> {
                 &constraints,
                 &overrides,
                 &build_constraints,
+                args.lock.as_deref(),
                 args.show_resolution || globals.verbose > 0,
                 args.lfs,
                 args.python,
