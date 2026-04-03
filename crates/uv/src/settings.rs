@@ -718,6 +718,15 @@ impl RunSettings {
     }
 }
 
+/// Source for lockfile resolution preferences in `uvx --lock`.
+#[derive(Debug, Clone)]
+pub(crate) enum LockPreference {
+    /// Auto-detect `uv.lock` from the target package's PyPI distribution.
+    Auto,
+    /// Use a specific local lockfile path.
+    Path(PathBuf),
+}
+
 /// The resolved settings to use for a `tool run` invocation.
 #[derive(Debug, Clone)]
 pub(crate) struct ToolRunSettings {
@@ -729,7 +738,7 @@ pub(crate) struct ToolRunSettings {
     pub(crate) constraints: Vec<PathBuf>,
     pub(crate) overrides: Vec<PathBuf>,
     pub(crate) build_constraints: Vec<PathBuf>,
-    pub(crate) lock: Option<PathBuf>,
+    pub(crate) lock: Option<LockPreference>,
     pub(crate) isolated: bool,
     pub(crate) show_resolution: bool,
     pub(crate) lfs: GitLfsSetting,
@@ -853,7 +862,13 @@ impl ToolRunSettings {
                 .into_iter()
                 .filter_map(Maybe::into_option)
                 .collect(),
-            lock: lock.and_then(Maybe::into_option),
+            lock: lock.map(|value| {
+                if value.is_empty() {
+                    LockPreference::Auto
+                } else {
+                    LockPreference::Path(PathBuf::from(value))
+                }
+            }),
             isolated,
             show_resolution,
             lfs,

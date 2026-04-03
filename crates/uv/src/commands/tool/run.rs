@@ -1,5 +1,6 @@
 use std::fmt::Display;
 use std::fmt::Write;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -15,9 +16,10 @@ use tracing::{debug, warn};
 use uv_cache::{Cache, Refresh};
 use uv_cache_info::Timestamp;
 use uv_cli::ExternalCommand;
-use uv_client::{BaseClientBuilder, RegistryClientBuilder};
+use uv_client::{BaseClientBuilder, MetadataFormat, RegistryClient, RegistryClientBuilder};
 use uv_configuration::{Concurrency, Constraints, GitLfsSetting, TargetTriple};
 use uv_distribution::LoweredExtraBuildDependencies;
+use uv_distribution_filename::SourceDistExtension;
 use uv_distribution_types::InstalledDist;
 use uv_distribution_types::{
     IndexCapabilities, IndexUrl, Name, NameRequirementSpecification, Requirement,
@@ -27,7 +29,7 @@ use uv_fs::CWD;
 use uv_fs::Simplified;
 use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
 use uv_normalize::PackageName;
-use uv_pep440::{VersionSpecifier, VersionSpecifiers};
+use uv_pep440::{Version, VersionSpecifier, VersionSpecifiers};
 use uv_pep508::MarkerTree;
 use uv_preview::Preview;
 use uv_python::PythonVersionFile;
@@ -61,7 +63,7 @@ use crate::commands::tool::common::{matching_packages, refine_interpreter};
 use crate::commands::tool::{Target, ToolRequest};
 use crate::commands::{diagnostics, project::environment::CachedEnvironment};
 use crate::printer::Printer;
-use crate::settings::ResolverInstallerSettings;
+use crate::settings::{LockPreference, ResolverInstallerSettings};
 use crate::settings::ResolverSettings;
 
 /// The user-facing command used to invoke a tool run.
@@ -105,7 +107,7 @@ pub(crate) async fn run(
     constraints: &[RequirementsSource],
     overrides: &[RequirementsSource],
     build_constraints: &[RequirementsSource],
-    lock_path: Option<&Path>,
+    lock_preference: Option<&LockPreference>,
     show_resolution: bool,
     lfs: GitLfsSetting,
     python: Option<String>,
@@ -293,7 +295,7 @@ pub(crate) async fn run(
         constraints,
         overrides,
         build_constraints,
-        lock_path,
+        lock_preference,
         show_resolution,
         python.as_deref(),
         python_platform,
@@ -717,6 +719,205 @@ impl std::fmt::Display for ToolRequirement {
     }
 }
 
+/// Attempt to fetch `uv.lock` from a package's distribution on PyPI.
+///
+/// Tries two sources in order:
+/// 1. **Wheel**: Downloads a wheel and looks for `{dist-info}/extra_metadata/uv.lock` in the zip.
+/// 2. **Sdist**: Downloads the sdist, extracts it, and looks for `uv.lock` in the source root.
+///
+/// Returns the lockfile contents as a string, or `None` if no lockfile was found.
+async fn fetch_lock_from_distribution(
+    package_name: &PackageName,
+    version: &Version,
+    client: &RegistryClient,
+    capabilities: &IndexCapabilities,
+    download_concurrency: &tokio::sync::Semaphore,
+) -> anyhow::Result<Option<String>> {
+    use uv_client::VersionFiles;
+
+    // Query the Simple API for the package's available files.
+    let results = client
+        .simple_detail(package_name, None, capabilities, download_concurrency)
+        .await
+        .with_context(|| {
+            format!("Failed to query registry for {package_name}=={version}")
+        })?;
+
+    for (_index_url, metadata_format) in &results {
+        let MetadataFormat::Simple(metadata) = metadata_format else {
+            continue;
+        };
+
+        for datum in metadata.iter() {
+            // Deserialize the archived version for comparison.
+            let datum_version =
+                rkyv::deserialize::<Version, rkyv::rancor::Error>(&datum.version)
+                    .expect("archived version always deserializes");
+
+            if datum_version != *version {
+                continue;
+            }
+
+            // Deserialize the file list.
+            let files = rkyv::deserialize::<VersionFiles, rkyv::rancor::Error>(&datum.files)
+                .expect("archived version files always deserializes");
+
+            // Try wheels first: look for extra_metadata/uv.lock in the zip.
+            // All wheels for a given version share the same dist-info, so we only
+            // need to check one. Prefer the smallest wheel to minimize download size.
+            let smallest_wheel = files
+                .wheels
+                .iter()
+                .min_by_key(|wheel| wheel.file.size.unwrap_or(u64::MAX));
+
+            if let Some(wheel) = smallest_wheel {
+                let Ok(url) = wheel.file.url.to_url() else {
+                    continue;
+                };
+
+                debug!(
+                    "Checking wheel for uv.lock: {}",
+                    wheel.name.to_string()
+                );
+
+                let response = client
+                    .uncached_client(&url)
+                    .get(url::Url::from(url.clone()))
+                    .header("accept-encoding", "identity")
+                    .send()
+                    .await;
+
+                let Ok(response) = response else {
+                    continue;
+                };
+
+                if !response.status().is_success() {
+                    continue;
+                }
+
+                let Ok(bytes) = response.bytes().await else {
+                    continue;
+                };
+
+                let cursor = Cursor::new(bytes.to_vec());
+                let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
+                    continue;
+                };
+
+                // Look for {dist-info}/extra_metadata/uv.lock in the zip entries.
+                let lock_entry_name = archive
+                    .file_names()
+                    .find(|name| name.ends_with("/extra_metadata/uv.lock"))
+                    .map(String::from);
+
+                if let Some(entry_name) = lock_entry_name {
+                    let Ok(mut file) = archive.by_name(&entry_name) else {
+                        continue;
+                    };
+
+                    let mut contents = String::new();
+                    if file.read_to_string(&mut contents).is_ok() {
+                        debug!(
+                            "Found uv.lock in wheel extra_metadata ({} bytes)",
+                            contents.len()
+                        );
+                        return Ok(Some(contents));
+                    }
+                }
+            }
+
+            // Fallback: try the first sdist. Download, extract, and look for
+            // uv.lock in the source root.
+            if let Some(source_dist) = files.source_dists.first() {
+                let Ok(url) = source_dist.file.url.to_url() else {
+                    continue;
+                };
+
+                // Determine the archive extension from the filename.
+                let Ok(extension) =
+                    SourceDistExtension::from_path(source_dist.name.to_string())
+                else {
+                    continue;
+                };
+
+                debug!(
+                    "Checking sdist for uv.lock: {}",
+                    source_dist.name.to_string()
+                );
+
+                let response = client
+                    .uncached_client(&url)
+                    .get(url::Url::from(url.clone()))
+                    .header("accept-encoding", "identity")
+                    .send()
+                    .await;
+
+                let Ok(response) = response else {
+                    continue;
+                };
+
+                if !response.status().is_success() {
+                    continue;
+                }
+
+                // Write the sdist to a temp file so we can use async extraction.
+                let temp_dir = tempfile::tempdir()
+                    .context("Failed to create temp directory for sdist extraction")?;
+                let sdist_temp = temp_dir.path().join("sdist");
+
+                let Ok(bytes) = response.bytes().await else {
+                    continue;
+                };
+
+                if let Err(err) = fs_err::tokio::write(&sdist_temp, &bytes).await {
+                    debug!("Failed to write sdist to temp file: {err}");
+                    continue;
+                }
+
+                // Extract the sdist archive.
+                let extract_dir = temp_dir.path().join("extracted");
+                fs_err::tokio::create_dir(&extract_dir).await?;
+
+                let file = fs_err::tokio::File::open(&sdist_temp).await;
+                let Ok(file) = file else {
+                    continue;
+                };
+                let reader = tokio::io::BufReader::new(file);
+
+                if let Err(err) =
+                    uv_extract::stream::archive(&url, reader, extension, &extract_dir).await
+                {
+                    debug!("Failed to extract sdist: {err}");
+                    continue;
+                }
+
+                // Find the top-level directory (PEP 625: single root dir) and
+                // look for uv.lock.
+                if let Ok(source_root) = uv_extract::strip_component(&extract_dir) {
+                    let lock_path = source_root.join("uv.lock");
+                    if lock_path.exists() {
+                        let contents = fs_err::tokio::read_to_string(&lock_path)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed to read uv.lock from sdist: {}",
+                                    lock_path.display()
+                                )
+                            })?;
+                        debug!(
+                            "Found uv.lock in sdist ({} bytes)",
+                            contents.len()
+                        );
+                        return Ok(Some(contents));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 /// Get or create a [`PythonEnvironment`] in which to run the specified tools.
 ///
 /// If the target tool is already installed in a compatible environment, returns that
@@ -727,7 +928,7 @@ async fn get_or_create_environment(
     constraints: &[RequirementsSource],
     overrides: &[RequirementsSource],
     build_constraints: &[RequirementsSource],
-    lock_path: Option<&Path>,
+    lock_preference: Option<&LockPreference>,
     show_resolution: bool,
     python: Option<&str>,
     python_platform: Option<TargetTriple>,
@@ -1126,20 +1327,98 @@ async fn get_or_create_environment(
     // preferences. This allows tool authors to ship reproducible dependency sets — the
     // resolver will prefer the locked versions but may choose different ones if constraints
     // require it.
+    //
+    // Two modes:
+    //   `--lock path/to/uv.lock` — read from a local file
+    //   `--lock` (no path)       — auto-fetch from the target package's PyPI distribution
     let lock;
-    let spec = if let Some(lock_file) = lock_path {
-        debug!("Reading lock preferences from: {}", lock_file.display());
-        let encoded = fs_err::tokio::read_to_string(lock_file)
-            .await
-            .with_context(|| format!("Failed to read lockfile: {}", lock_file.display()))?;
-        lock = toml::from_str::<uv_resolver::Lock>(&encoded)
-            .with_context(|| format!("Failed to parse lockfile: {}", lock_file.display()))?;
-        spec.with_preferences(PreferenceLocation::Lock {
-            lock: &lock,
-            install_path: lock_file.parent().unwrap_or(Path::new(".")),
-        })
-    } else {
-        spec
+    let spec = match lock_preference {
+        Some(LockPreference::Path(lock_file)) => {
+            debug!("Reading lock preferences from: {}", lock_file.display());
+            let encoded = fs_err::tokio::read_to_string(lock_file)
+                .await
+                .with_context(|| format!("Failed to read lockfile: {}", lock_file.display()))?;
+            lock = toml::from_str::<uv_resolver::Lock>(&encoded)
+                .with_context(|| format!("Failed to parse lockfile: {}", lock_file.display()))?;
+            spec.with_preferences(PreferenceLocation::Lock {
+                lock: &lock,
+                install_path: lock_file.parent().unwrap_or(Path::new(".")),
+            })
+        }
+        Some(LockPreference::Auto) => {
+            // Extract the target package name and version from the requirement.
+            let lock_contents = if let ToolRequirement::Package { requirement, .. } = &from {
+                // Extract the exact version from the specifier (e.g., ==2.0.21).
+                let version = match &requirement.source {
+                    RequirementSource::Registry { specifier, .. } => specifier
+                        .iter()
+                        .find_map(|spec| {
+                            if *spec.operator() == uv_pep440::Operator::Equal {
+                                Some(spec.version().clone())
+                            } else {
+                                None
+                            }
+                        }),
+                    _ => None,
+                };
+
+                if let Some(version) = version {
+                    debug!(
+                        "Auto-fetching uv.lock from distribution: {}=={}",
+                        requirement.name, version
+                    );
+
+                    // Build a registry client to query PyPI.
+                    let client = RegistryClientBuilder::new(
+                        client_builder
+                            .clone()
+                            .keyring(settings.resolver.keyring_provider),
+                        cache.clone(),
+                    )
+                    .index_locations(settings.resolver.index_locations.clone())
+                    .index_strategy(settings.resolver.index_strategy)
+                    .markers(interpreter.markers())
+                    .platform(interpreter.platform())
+                    .build();
+
+                    let capabilities = IndexCapabilities::default();
+
+                    match fetch_lock_from_distribution(
+                        &requirement.name,
+                        &version,
+                        &client,
+                        &capabilities,
+                        &concurrency.downloads_semaphore,
+                    )
+                    .await
+                    {
+                        Ok(contents) => contents,
+                        Err(err) => {
+                            debug!("Failed to fetch lock from distribution: {err}");
+                            None
+                        }
+                    }
+                } else {
+                    debug!("Cannot auto-fetch lock: no exact version pinned for {}", requirement.name);
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(encoded) = lock_contents {
+                lock = toml::from_str::<uv_resolver::Lock>(&encoded)
+                    .context("Failed to parse lockfile fetched from distribution")?;
+                spec.with_preferences(PreferenceLocation::Lock {
+                    lock: &lock,
+                    install_path: Path::new("."),
+                })
+            } else {
+                debug!("No uv.lock found in distribution, proceeding without lock preferences");
+                spec
+            }
+        }
+        None => spec,
     };
 
     // Read the `--build-constraints` requirements.
