@@ -5489,14 +5489,19 @@ pub struct ToolRunArgs {
 
     /// Use a `uv.lock` file to provide version preferences for dependency resolution.
     ///
-    /// When provided, the locked versions in the given file will be used as soft preferences
-    /// during resolution. The resolver will prefer these versions but may choose different
-    /// ones if constraints require it.
+    /// When provided with a path (via `--lock=path/to/uv.lock`), the locked versions in the
+    /// given file will be used as soft preferences during resolution. When provided without
+    /// a path (just `--lock`), the lockfile will be fetched automatically from the target
+    /// package's PyPI distribution (first checking the wheel's
+    /// `.dist-info/extra_metadata/uv.lock`, then falling back to the sdist).
+    ///
+    /// The resolver will prefer locked versions but may choose different ones if constraints
+    /// require it.
     ///
     /// This is useful for ensuring that tool dependencies match the versions tested by the
     /// package author, rather than resolving to the latest compatible versions on PyPI.
-    #[arg(long, value_parser = parse_maybe_file_path, value_hint = ValueHint::FilePath)]
-    pub lock: Option<Maybe<PathBuf>>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "", require_equals = true, value_hint = ValueHint::FilePath)]
+    pub lock: Option<String>,
 
     /// Run the tool in an isolated virtual environment, ignoring any already-installed tools [env:
     /// UV_ISOLATED=]
